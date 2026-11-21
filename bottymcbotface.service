@@ -1,6 +1,7 @@
 [Unit]
 Description=BottyMcBotface Discord bot
-After=network.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 ConditionPathExists=/home/pi/bot/release/bottymcbotface-rs
 
 [Service]
