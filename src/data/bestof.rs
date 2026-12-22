@@ -237,9 +237,14 @@ impl BestOf {
         &mut self,
         persist_db: &mut db::BotDatabase,
     ) -> Result<(), Box<dyn Error>> {
-        let db_conn = persist_db.get_conn();
+        if self.runtime_db.is_empty() {
+            return Ok(());
+        }
 
-        // upsert all messages in runtime_db into the persisted database
+        let mut tx = persist_db.get_conn().begin().await?;
+
+        // upsert all messages in runtime_db into the persisted database in a single transaction,
+        // skipping unchanged rows so SQLite does not dirty pages unnecessarily
         for msg in self.runtime_db.values() {
             sqlx::query(
                 "INSERT INTO messages (id, author, content, link, channel, count, timestamp, image, last_posted_at)
@@ -252,7 +257,15 @@ impl BestOf {
              count = excluded.count,
              timestamp = excluded.timestamp,
              image = excluded.image,
-             last_posted_at = COALESCE(excluded.last_posted_at, messages.last_posted_at)",
+             last_posted_at = COALESCE(excluded.last_posted_at, messages.last_posted_at)
+             WHERE messages.author IS NOT excluded.author
+                OR messages.content IS NOT excluded.content
+                OR messages.link IS NOT excluded.link
+                OR messages.channel IS NOT excluded.channel
+                OR messages.count IS NOT excluded.count
+                OR messages.timestamp IS NOT excluded.timestamp
+                OR messages.image IS NOT excluded.image
+                OR (excluded.last_posted_at IS NOT NULL AND messages.last_posted_at IS NOT excluded.last_posted_at)",
             )
             .bind(msg.id)
             .bind(&msg.author)
@@ -263,9 +276,11 @@ impl BestOf {
             .bind(msg.timestamp)
             .bind(&msg.image)
             .bind(&msg.last_posted_at)
-            .execute(db_conn)
+            .execute(&mut *tx)
             .await?;
         }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -941,5 +956,139 @@ mod tests {
                 .as_deref(),
             Some(now.to_rfc3339().as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn update_persisted_db_handles_empty_and_upserts_batch() {
+        let mut db = db::BotDatabase::new_with_path(":memory:");
+        db.run_migration().await.unwrap();
+
+        let mut bestof = BestOf::new();
+        bestof.update_persisted_db(&mut db).await.unwrap();
+
+        let mut msg1 = sample_msg(1, 2024, 1, 10, Some("2026-01-01T15:00:00+00:00"));
+        msg1.image = Some("https://cdn.discordapp.com/attachments/1/2/pic.png".to_string());
+        let msg2 = sample_msg(2, 2025, 2, 20, None);
+        bestof.runtime_db.insert(1, msg1.clone());
+        bestof.runtime_db.insert(2, msg2.clone());
+        bestof.update_persisted_db(&mut db).await.unwrap();
+
+        let mut reloaded = BestOf::new();
+        reloaded.load_from_persisted_db(&mut db).await.unwrap();
+        assert_eq!(reloaded.runtime_db.len(), 2);
+
+        let loaded1 = reloaded.runtime_db.get(&1).unwrap();
+        assert_eq!(loaded1.author, msg1.author);
+        assert_eq!(loaded1.content, msg1.content);
+        assert_eq!(loaded1.link, msg1.link);
+        assert_eq!(loaded1.channel, msg1.channel);
+        assert_eq!(loaded1.count, msg1.count);
+        assert_eq!(loaded1.timestamp, msg1.timestamp);
+        assert_eq!(loaded1.image, msg1.image);
+        assert_eq!(loaded1.last_posted_at, msg1.last_posted_at);
+
+        let loaded2 = reloaded.runtime_db.get(&2).unwrap();
+        assert_eq!(loaded2.count, msg2.count);
+        assert_eq!(loaded2.image, None);
+        assert_eq!(loaded2.last_posted_at, None);
+
+        // Updating count while runtime_db has last_posted_at = None preserves SQLite's non-NULL value.
+        let mut stale_msg1 = bestof.runtime_db.get(&1).unwrap().clone();
+        stale_msg1.count = 12;
+        stale_msg1.last_posted_at = None;
+        bestof.runtime_db.insert(1, stale_msg1);
+        bestof.update_persisted_db(&mut db).await.unwrap();
+
+        let mut reloaded_after_coalesce = BestOf::new();
+        reloaded_after_coalesce
+            .load_from_persisted_db(&mut db)
+            .await
+            .unwrap();
+        let after_coalesce = reloaded_after_coalesce.runtime_db.get(&1).unwrap();
+        assert_eq!(after_coalesce.count, 12);
+        assert_eq!(
+            after_coalesce.last_posted_at.as_deref(),
+            Some("2026-01-01T15:00:00+00:00")
+        );
+
+        // Updating last_posted_at to a new Some(...) writes the new timestamp.
+        bestof.runtime_db.get_mut(&1).unwrap().last_posted_at =
+            Some("2026-11-11T15:00:00+00:00".to_string());
+        bestof.update_persisted_db(&mut db).await.unwrap();
+
+        let mut reloaded_after_ts_update = BestOf::new();
+        reloaded_after_ts_update
+            .load_from_persisted_db(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded_after_ts_update
+                .runtime_db
+                .get(&1)
+                .unwrap()
+                .last_posted_at
+                .as_deref(),
+            Some("2026-11-11T15:00:00+00:00")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_persisted_db_skips_unchanged_rows() {
+        let mut db = db::BotDatabase::new_with_path(":memory:");
+        db.run_migration().await.unwrap();
+
+        sqlx::raw_sql(
+            "CREATE TABLE update_count (n INTEGER NOT NULL);
+             INSERT INTO update_count (n) VALUES (0);
+             CREATE TRIGGER messages_after_update AFTER UPDATE ON messages
+             BEGIN
+                 UPDATE update_count SET n = n + 1;
+             END;",
+        )
+        .execute(db.get_conn())
+        .await
+        .unwrap();
+
+        let mut bestof = BestOf::new();
+        bestof
+            .runtime_db
+            .insert(1, sample_msg(1, 2024, 1, 10, None));
+        bestof.runtime_db.insert(
+            2,
+            sample_msg(2, 2025, 2, 20, Some("2026-02-20T15:00:00+00:00")),
+        );
+
+        // Initial insert should not fire the UPDATE trigger.
+        bestof.update_persisted_db(&mut db).await.unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT n FROM update_count")
+            .fetch_one(db.get_conn())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Re-running with no changes should skip both rows.
+        bestof.update_persisted_db(&mut db).await.unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT n FROM update_count")
+            .fetch_one(db.get_conn())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Mutating one row should update exactly one row.
+        bestof.runtime_db.get_mut(&1).unwrap().count = 99;
+        bestof.update_persisted_db(&mut db).await.unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT n FROM update_count")
+            .fetch_one(db.get_conn())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Re-running with no further changes should keep the count at 1.
+        bestof.update_persisted_db(&mut db).await.unwrap();
+        let (count,): (i64,) = sqlx::query_as("SELECT n FROM update_count")
+            .fetch_one(db.get_conn())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
